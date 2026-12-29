@@ -1,0 +1,1079 @@
+name: apk
+on: [workflow_dispatch, push]
+
+env:
+  NDK: 27.0.12077973
+  BT: 34.0.0
+  PLAT: android-34
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: android-actions/setup-android@v3
+
+      - name: sdk
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;$NDK" "build-tools;$BT" "platforms;$PLAT"
+
+      - name: write sources
+        run: |
+          mkdir -p modmenu/cpp modmenu/java/com/modmenu modmenu/tools pkg/bin classes dex
+          cat > modmenu/cpp/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(modmenu CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          include(FetchContent)
+          FetchContent_Declare(dobby GIT_REPOSITORY https://github.com/jmpews/Dobby GIT_TAG master GIT_SHALLOW TRUE)
+          FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui GIT_TAG v1.91.5 GIT_SHALLOW TRUE)
+          FetchContent_MakeAvailable(dobby imgui)
+          add_library(modmenu SHARED main.cpp sdk.cpp features.cpp menu.cpp
+            ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp
+            ${imgui_SOURCE_DIR}/imgui_tables.cpp ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+            ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
+          target_include_directories(modmenu PRIVATE ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+          target_compile_definitions(modmenu PRIVATE IMGUI_IMPL_OPENGL_ES3)
+          target_link_libraries(modmenu dobby EGL GLESv3 android log)
+          EOF
+          cat > modmenu/cpp/names.h <<'EOF'
+          #pragma once
+          namespace names {
+          inline const char* const kEntity[] = {"BattlePlayer","BattleCharacter","Hero","Character", nullptr};
+          inline const char* const kTeam[]   = {"teamIndex","teamId","team","m_Team","ownerTeamIndex", nullptr};
+          inline const char* const kHp[]     = {"health","hp","currentHealth","hitPoints","m_Health", nullptr};
+          inline const char* const kMaxHp[]  = {"maxHealth","maxHp","totalHealth","maxHitPoints", nullptr};
+          inline const char* const kLocal[]  = {"isLocalPlayer","isLocal","isMe","isLocalHero","isSelf", nullptr};
+          inline const char* const kAmmo[]   = {"ammo","currentAmmo","ammoCount","loadedAmmo", nullptr};
+          inline const char* const kProj[]   = {"BattleProjectile","Projectile","Bullet","Shot","AttackProjectile", nullptr};
+          inline const char* const kInput[]  = {"BattleInput","Input","InputManager","PlayerInput","InputController", nullptr};
+          inline const char* const kInst[]   = {"instance","Instance","s_Instance","_instance", nullptr};
+          }
+          EOF
+          cat > modmenu/cpp/sdk.h <<'EOF'
+          #pragma once
+          #include <cstdio>
+          #include <cstdint>
+          #include <cmath>
+          #include <string>
+          #include <vector>
+          #include <unordered_map>
+          #include <dlfcn.h>
+          #include <android/log.h>
+
+          #define MLOG(...) __android_log_print(ANDROID_LOG_INFO, "modmenu", __VA_ARGS__)
+
+          struct Vec2 { float x = 0, y = 0; };
+          struct Vec3 { float x = 0, y = 0, z = 0; };
+          inline Vec3 operator+(Vec3 a, Vec3 b){ return {a.x+b.x, a.y+b.y, a.z+b.z}; }
+          inline Vec3 operator-(Vec3 a, Vec3 b){ return {a.x-b.x, a.y-b.y, a.z-b.z}; }
+          inline Vec3 operator*(Vec3 a, float s){ return {a.x*s, a.y*s, a.z*s}; }
+          inline float vlen(Vec3 a){ return sqrtf(a.x*a.x + a.y*a.y + a.z*a.z); }
+          inline Vec3 vcross(Vec3 a, Vec3 b){ return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x}; }
+          inline float vdot(Vec3 a, Vec3 b){ return a.x*b.x + a.y*b.y + a.z*b.z; }
+
+          struct Il2Obj { void* klass; void* monitor; };
+          struct Il2Arr { Il2Obj o; void* bounds; uintptr_t len; void* items[1]; };
+
+          #define IC_FNS(X) \
+           X(void*, domain_get, ()) \
+           X(void**, domain_get_assemblies, (void*, size_t*)) \
+           X(void*, assembly_get_image, (void*)) \
+           X(const char*, image_get_name, (void*)) \
+           X(size_t, image_get_class_count, (void*)) \
+           X(void*, image_get_class, (void*, size_t)) \
+           X(void*, class_from_name, (void*, const char*, const char*)) \
+           X(const char*, class_get_name, (void*)) \
+           X(const char*, class_get_namespace, (void*)) \
+           X(void*, class_get_method_from_name, (void*, const char*, int)) \
+           X(void*, class_get_field_from_name, (void*, const char*)) \
+           X(size_t, field_get_offset, (void*)) \
+           X(void*, class_get_fields, (void*, void**)) \
+           X(void*, class_get_parent, (void*)) \
+           X(const char*, field_get_name, (void*)) \
+           X(void, field_static_get_value, (void*, void*)) \
+           X(void*, class_get_type, (void*)) \
+           X(void*, type_get_object, (void*)) \
+           X(void*, runtime_invoke, (void*, void*, void**, void**)) \
+           X(void*, object_unbox, (void*))
+
+          namespace ic {
+          #define D(ret,name,args) using fn_##name = ret(*)args; extern fn_##name name;
+          IC_FNS(D)
+          #undef D
+          }
+
+          bool  ic_load();
+          void* get_class(const char* name);
+          void* get_class_ns(const char* ns, const char* name);
+          std::vector<void*> find_objects(void* klass);
+          void* obj_transform(void* klass, void* obj);
+          bool  transform_pos(void* transform, Vec3& out);
+          bool  w2s(Vec3 world, Vec2& screen);
+          void  ic_dump_classes(FILE* f, const char* const* needles);
+          EOF
+          cat > modmenu/cpp/sdk.cpp <<'EOF'
+          #include "sdk.h"
+          #include <cstring>
+          #include <cstdio>
+
+          #define D(ret,name,args) ic::fn_##name ic::name = nullptr;
+          IC_FNS(D)
+
+          bool ic_load(){
+          #define L(ret,name,args) ic::name = (ic::fn_##name)dlsym(RTLD_DEFAULT, "il2cpp_" #name);
+              IC_FNS(L)
+              return ic::domain_get && ic::domain_get_assemblies && ic::assembly_get_image &&
+                     ic::runtime_invoke && ic::class_get_method_from_name && ic::type_get_object;
+          }
+
+          static std::unordered_map<std::string, void*> g_cls;
+          static std::unordered_map<std::string, void*> g_clsns;
+          static bool g_built = false;
+
+          static void add_image(void* img){
+              if(!img) return;
+              size_t c = ic::image_get_class_count(img);
+              for(size_t i = 0; i < c; ++i){
+                  void* k = ic::image_get_class(img, i); if(!k) continue;
+                  const char* nm = ic::class_get_name(k); if(!nm) continue;
+                  const char* ns = ic::class_get_namespace(k); if(!ns) ns = "";
+                  g_cls.emplace(nm, k);
+                  std::string key = std::string(ns) + "::" + nm;
+                  g_clsns.emplace(key, k);
+              }
+          }
+
+          void* get_class(const char* name){
+              if(!g_built){
+                  g_built = true;
+                  size_t n = 0; void** asms = ic::domain_get_assemblies(ic::domain_get(), &n);
+                  for(size_t i = 0; i < n; ++i){
+                      void* img = ic::assembly_get_image(asms[i]); const char* nm = ic::image_get_name(img);
+                      if(nm && (strstr(nm,"Assembly-CSharp") || strstr(nm,"client") || strstr(nm,"UnityEngine.CoreModule")))
+                          add_image(img);
+                  }
+                  for(size_t i = 0; i < n; ++i) add_image(ic::assembly_get_image(asms[i]));
+              }
+              auto it = g_cls.find(name);
+              return it == g_cls.end() ? nullptr : it->second;
+          }
+
+          void* get_class_ns(const char* ns, const char* name){
+              get_class(name);
+              auto it = g_clsns.find(std::string(ns) + "::" + name);
+              return it == g_clsns.end() ? nullptr : it->second;
+          }
+
+          std::vector<void*> find_objects(void* klass){
+              std::vector<void*> out; if(!klass) return out;
+              void* uobj = get_class_ns("UnityEngine", "Object"); if(!uobj) return out;
+              void* typeObj = ic::type_get_object(ic::class_get_type(klass));
+              void* exc = nullptr; void* arr = nullptr;
+              static void* m1 = nullptr; static bool t1 = false;
+              if(!t1){ t1 = true; m1 = ic::class_get_method_from_name(uobj, "FindObjectsOfType", 1); }
+              if(m1){ void* p[1] = { typeObj }; arr = ic::runtime_invoke(m1, nullptr, p, &exc); }
+              else {
+                  static void* m2 = nullptr; static bool t2 = false;
+                  if(!t2){ t2 = true; m2 = ic::class_get_method_from_name(uobj, "FindObjectsByType", 2); }
+                  if(m2){ int32_t mode = 0; void* p[2] = { typeObj, &mode }; arr = ic::runtime_invoke(m2, nullptr, p, &exc); }
+              }
+              if(arr){ auto* a = (Il2Arr*)arr; for(uintptr_t i = 0; i < a->len; ++i) if(a->items[i]) out.push_back(a->items[i]); }
+              return out;
+          }
+
+          void* obj_transform(void* klass, void* obj){
+              static std::unordered_map<void*, void*> cache; static std::unordered_map<void*, void*> trc;
+              auto tc = trc.find(obj);
+              if(tc != trc.end()) return tc->second;
+              auto it = cache.find(klass); void* m;
+              if(it == cache.end()){ m = ic::class_get_method_from_name(klass, "get_transform", 0); cache[klass] = m; }
+              else m = it->second;
+              if(!m || !obj) return nullptr;
+              void* exc = nullptr; void* tr = ic::runtime_invoke(m, obj, nullptr, &exc);
+              trc[obj] = tr; return tr;
+          }
+
+          bool transform_pos(void* tr, Vec3& out){
+              static void* m = nullptr;
+              if(!m){ void* t = get_class_ns("UnityEngine", "Transform"); if(!t) return false;
+                      m = ic::class_get_method_from_name(t, "get_position", 0); }
+              if(!m || !tr) return false;
+              void* exc = nullptr; void* r = ic::runtime_invoke(m, tr, nullptr, &exc);
+              if(!r) return false;
+              out = *(Vec3*)ic::object_unbox(r); return true;
+          }
+
+          static void* camera_main(){
+              static void* m = nullptr; static bool t = false;
+              if(!t){ t = true; void* c = get_class_ns("UnityEngine", "Camera");
+                      if(c) m = ic::class_get_method_from_name(c, "get_main", 0); }
+              if(!m) return nullptr;
+              void* exc = nullptr; return ic::runtime_invoke(m, nullptr, nullptr, &exc);
+          }
+
+          bool w2s(Vec3 world, Vec2& screen){
+              static void* m = nullptr; static bool t = false;
+              if(!t){ t = true; void* c = get_class_ns("UnityEngine", "Camera");
+                      if(c) m = ic::class_get_method_from_name(c, "WorldToScreenPoint", 1); }
+              void* cam = camera_main(); if(!m || !cam) return false;
+              Vec3 arg = world; void* p[1] = { &arg }; void* exc = nullptr;
+              void* r = ic::runtime_invoke(m, cam, p, &exc); if(!r) return false;
+              Vec3 o = *(Vec3*)ic::object_unbox(r);
+              if(o.z <= 0.0f) return false;
+              screen = { o.x, o.y }; return true;
+          }
+
+          void ic_dump_classes(FILE* f, const char* const* needles){
+              if(!g_built) get_class("__none__");
+              for(auto& kv : g_cls){
+                  for(int i = 0; needles[i]; ++i)
+                      if(strcasestr(kv.first.c_str(), needles[i])){ fprintf(f, "class %s  %p\n", kv.first.c_str(), kv.second); break; }
+              }
+          }
+          EOF
+          cat > modmenu/cpp/features.h <<'EOF'
+          #pragma once
+          #include "sdk.h"
+
+          struct Cfg {
+              bool aimbot=true, lead=true, autoShoot=true, holdFire=true, autoDodge=true, dodgeShots=true, zigzag=false;
+              int  targetMode=0;
+              float range=9.0f, projSpeed=18.0f, leadExtra=0.0f;
+              float dodgeRadius=1.5f, dodgeLead=0.45f, dodgePower=1.0f, zigSpeed=6.0f, retap=0.12f;
+              bool autoSuper=false, autoGadget=false, autoHyper=false;
+              float superHp=45.0f, gadgetHp=45.0f, superRange=7.0f;
+              bool killAura=false; float auraRange=2.4f;
+              bool follow=false, spin=false, retreat=false;
+              float followDist=3.5f, spinSpeed=2.0f, retreatHp=25.0f, moveScale=1.0f;
+              bool esp=true, espBox=true, espHp=true, espName=false, espDist=true, espAmmo=true, espLine=false;
+              bool projTracer=true, fovCircle=true, crosshair=true, rangeRing=false, fpsHud=true;
+              float maxDist=30.0f, boxWidth=0.45f;
+              bool autoPin=false, autoAgain=false, antiAfk=true;
+              float pinEvery=6.0f, againEvery=3.5f;
+              float pinX=0.88f, pinY=0.90f, againX=0.72f, againY=0.80f;
+          };
+          extern Cfg cfg;
+
+          struct RunInfo { int ents=0, projs=0; bool hasLocal=false, haveInput=false; float fps=0; };
+          extern RunInfo g_info;
+          extern std::string g_filesDir;
+
+          void features_init();
+          void features_tick(float dt);
+          void features_overlay(void* drawList, float w, float h);
+          void features_dump();
+          void draw_menu();
+          EOF
+          cat > modmenu/cpp/features.cpp <<'EOF'
+          #include "features.h"
+          #include "names.h"
+          #include "imgui.h"
+          #include <cstdio>
+          #include <cctype>
+          #include <ctime>
+          #include <algorithm>
+
+          Cfg cfg;
+          RunInfo g_info;
+
+          struct Ent  { void* obj=nullptr; void* tr=nullptr; Vec3 pos{}, vel{}; float hp=-1, maxhp=-1; int team=-1, ammo=-1; bool local=false, enemy=false; };
+          struct Proj { Vec3 pos{}, vel{}; };
+          struct AOff { int team=-1, hp=-1, maxhp=-1, local=-1, ammo=-1; };
+          struct World {
+              std::vector<Ent> ents; std::vector<Proj> projs;
+              std::vector<std::pair<void*, Vec3>> prevEnt, prevProj;
+              void* entCls = nullptr; void* projCls = nullptr;
+              AOff off; bool hasMe = false; int localIdx = 0, myTeam = -1;
+              float meHp = 100, meMax = 100; Vec3 me{};
+              double time = 0;
+          } W;
+
+          struct Inp { void* obj=nullptr; int mv=-1,mvx=-1,mvy=-1, at=-1,atx=-1,aty=-1, fire=-1, sup=-1,supx=-1,supy=-1, supf=-1, gad=-1; };
+          static Inp inp;
+
+          static double now_s(){ timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec*1e-9; }
+
+          static int foff(void* k, const char* const* cands){
+              for(int i = 0; cands[i]; ++i){ void* f = ic::class_get_field_from_name(k, cands[i]); if(f) return (int)ic::field_get_offset(f); }
+              return -1;
+          }
+          static float read_hp(char* p, int off){
+              if(off < 0) return -1;
+              int32_t i = *(int32_t*)(p + off);
+              if(i > 0 && i < 1000000) return (float)i;
+              float f = *(float*)(p + off);
+              return (f >= 0 && f < 1e7f) ? f : -1;
+          }
+          static float read_f(char* p, int off){ return off < 0 ? -1 : *(float*)(p + off); }
+
+          static int find_in_prev(const std::vector<std::pair<void*, Vec3>>& v, void* o, Vec3& out){
+              for(auto& e : v) if(e.first == o){ out = e.second; return 1; }
+              return 0;
+          }
+
+          static void world_update(float dt){
+              double t = now_s();
+              static double lastScan = 0;
+              if(t - lastScan > 0.25){
+                  double sdt = lastScan > 0 ? (t - lastScan) : 0.25; lastScan = t;
+                  if(!W.entCls) for(int i = 0; names::kEntity[i] && !W.entCls; ++i) W.entCls = get_class(names::kEntity[i]);
+                  if(!W.projCls) for(int i = 0; names::kProj[i] && !W.projCls; ++i) W.projCls = get_class(names::kProj[i]);
+                  if(W.entCls){
+                      if(W.off.hp == -1 && W.off.team == -1){
+                          W.off.team  = foff(W.entCls, names::kTeam);
+                          W.off.hp    = foff(W.entCls, names::kHp);
+                          W.off.maxhp = foff(W.entCls, names::kMaxHp);
+                          W.off.local = foff(W.entCls, names::kLocal);
+                          W.off.ammo  = foff(W.entCls, names::kAmmo);
+                      }
+                      std::vector<std::pair<void*, Vec3>> np;
+                      std::vector<void*> objs = find_objects(W.entCls);
+                      std::vector<Ent> ne;
+                      W.hasMe = false; W.myTeam = -1;
+                      for(void* o : objs){
+                          Ent e; e.obj = o; e.tr = obj_transform(W.entCls, o);
+                          if(!e.tr || !transform_pos(e.tr, e.pos)) continue;
+                          char* p = (char*)o;
+                          e.hp = read_hp(p, W.off.hp); e.maxhp = read_hp(p, W.off.maxhp);
+                          e.team = W.off.team >= 0 ? *(int32_t*)(p + W.off.team) : -1;
+                          e.ammo = W.off.ammo >= 0 ? *(int32_t*)(p + W.off.ammo) : -1;
+                          e.local = W.off.local >= 0 ? (*(uint8_t*)(p + W.off.local) != 0) : false;
+                          for(auto& q : W.prevEnt) if(q.first == o){ e.vel = (e.pos - q.second) * (1.0f/(float)sdt); break; }
+                          np.push_back({o, e.pos});
+                          ne.push_back(e);
+                      }
+                      W.prevEnt.swap(np); W.ents.swap(ne);
+                      if(!W.ents.empty()){
+                          int li = -1;
+                          for(size_t i = 0; i < W.ents.size(); ++i) if(W.ents[i].local){ li = (int)i; break; }
+                          if(li < 0){ li = 0; }
+                          W.localIdx = li; W.hasMe = true;
+                          W.myTeam = W.ents[li].team;
+                          W.me = W.ents[li].pos; W.meHp = W.ents[li].hp; W.meMax = W.ents[li].maxhp;
+                          for(size_t i = 0; i < W.ents.size(); ++i) W.ents[i].enemy = (i != (size_t)li) && (W.myTeam < 0 || W.ents[i].team != W.myTeam);
+                      }
+                  }
+                  if(W.projCls){
+                      std::vector<void*> po = find_objects(W.projCls);
+                      std::vector<std::pair<void*, Vec3>> np; W.projs.clear();
+                      for(void* o : po){
+                          void* tr = obj_transform(W.projCls, o); Vec3 p;
+                          if(!tr || !transform_pos(tr, p)) continue;
+                          Proj pr; pr.pos = p;
+                          for(auto& q : W.prevProj) if(q.first == o){ pr.vel = (p - q.second) * (1.0f/(float)sdt); break; }
+                          np.push_back({o, p}); W.projs.push_back(pr);
+                      }
+                      W.prevProj.swap(np);
+                  }
+              } else {
+                  for(auto& e : W.ents){
+                      Vec3 p;
+                      if(e.tr && transform_pos(e.tr, p)){ if(dt > 0.0001f) e.vel = e.vel*0.6f + ((p - e.pos)*(1.0f/dt))*0.4f; e.pos = p; }
+                  }
+                  if(W.hasMe && W.localIdx < (int)W.ents.size()){ W.me = W.ents[W.localIdx].pos; W.meHp = W.ents[W.localIdx].hp; }
+              }
+              g_info.ents = (int)W.ents.size(); g_info.projs = (int)W.projs.size(); g_info.hasLocal = W.hasMe;
+          }
+
+          static bool hs(const std::string& s, const char* t){ return s.find(t) != std::string::npos; }
+          static bool input_discover(){
+              if(inp.obj) return true;
+              for(int i = 0; names::kInput[i]; ++i){
+                  void* k = get_class(names::kInput[i]); if(!k) continue;
+                  void* inst = nullptr;
+                  for(int j = 0; names::kInst[j] && !inst; ++j){
+                      void* f = ic::class_get_field_from_name(k, names::kInst[j]);
+                      if(f){ void* o = nullptr; ic::field_static_get_value(f, &o); inst = o; }
+                  }
+                  if(!inst){ auto v = find_objects(k); if(!v.empty()) inst = v[0]; }
+                  if(!inst) continue;
+                  Inp c; c.obj = inst;
+                  for(void* kk = k; kk; kk = ic::class_get_parent(kk)){
+                      void* iter = nullptr; void* f;
+                      while((f = ic::class_get_fields(kk, &iter))){
+                          const char* fn = ic::field_get_name(f); if(!fn) continue;
+                          std::string s; for(const char* q = fn; *q; ++q) s += (char)tolower((unsigned char)*q);
+                          int off = (int)ic::field_get_offset(f);
+                          bool ax = hs(s,"axis")||hs(s,"dir")||hs(s,"vec");
+                          if(hs(s,"move") && ax) c.mv = off;
+                          else if(hs(s,"move") && s.back()=='x') c.mvx = off;
+                          else if(hs(s,"move") && s.back()=='y') c.mvy = off;
+                          else if((hs(s,"attack")||hs(s,"aim")) && ax) c.at = off;
+                          else if((hs(s,"attack")||hs(s,"aim")) && s.back()=='x') c.atx = off;
+                          else if((hs(s,"attack")||hs(s,"aim")) && s.back()=='y') c.aty = off;
+                          else if(hs(s,"super") && ax) c.sup = off;
+                          else if(hs(s,"super") && s.back()=='x') c.supx = off;
+                          else if(hs(s,"super") && s.back()=='y') c.supy = off;
+                          else if(hs(s,"super") && (hs(s,"press")||hs(s,"hold")||hs(s,"fire"))) c.supf = off;
+                          else if(hs(s,"gadget") && (hs(s,"press")||hs(s,"use")||hs(s,"trig")||hs(s,"hold"))) c.gad = off;
+                          else if((hs(s,"fire")||hs(s,"shoot")||hs(s,"hold")||hs(s,"attack")) && (hs(s,"hold")||hs(s,"press")||hs(s,"down")||hs(s,"flag"))) c.fire = off;
+                      }
+                  }
+                  if(c.mv >= 0 || (c.mvx >= 0 && c.mvy >= 0)){ inp = c; MLOG("input %s mv=%d at=%d fire=%d sup=%d gad=%d", names::kInput[i], c.mv, c.at, c.fire, c.sup, c.gad); return true; }
+              }
+              return false;
+          }
+          static bool inp_ok(){ return inp.obj && (inp.mv >= 0 || (inp.mvx >= 0 && inp.mvy >= 0)); }
+          static void wv(char* b, int v2, int x, int y, Vec2 v){
+              if(v2 >= 0) *(Vec2*)(b + v2) = v;
+              else { if(x >= 0) *(float*)(b + x) = v.x; if(y >= 0) *(float*)(b + y) = v.y; }
+          }
+
+          static Vec2 dir_world(Vec3 target, bool& ok){
+              ok = false; Vec2 a, c;
+              if(!W.hasMe || !w2s(W.me, a) || !w2s(target, c)) return {0,0};
+              Vec2 d{ c.x - a.x, c.y - a.y }; float l = sqrtf(d.x*d.x + d.y*d.y);
+              if(l < 1e-3f) return {0,0};
+              ok = true; return { d.x/l, d.y/l };
+          }
+          static Ent* pick_target(){
+              Ent* best = nullptr; float bs = 1e9f;
+              for(auto& e : W.ents){
+                  if(!e.enemy) continue;
+                  if(e.hp == 0.0f) continue;
+                  float d = vlen(e.pos - W.me);
+                  if(d > 14.0f) continue;
+                  float score = cfg.targetMode == 1 ? (e.hp + d*0.05f) : d;
+                  if(score < bs){ bs = score; best = &e; }
+              }
+              return best;
+          }
+          static Vec2 dodge_vec(){
+              Vec2 out{0,0}; const Vec3 up{0,1,0};
+              if(!W.hasMe) return out;
+              for(auto& p : W.projs){
+                  Vec3 rel = p.pos - W.me, rv = p.vel;
+                  float vv = vdot(rv, rv); if(vv < 0.05f) continue;
+                  float tca = -vdot(rel, rv) / vv;
+                  if(tca < 0 || tca > cfg.dodgeLead) continue;
+                  Vec3 closest = rel + rv * tca; float d = vlen(closest);
+                  if(d > cfg.dodgeRadius) continue;
+                  Vec3 side = vcross(up, rv); float sl = vlen(side); if(sl < 1e-3f) continue;
+                  side = side * (1.0f/sl);
+                  if(vdot(side, closest) < 0) side = side * -1.0f;
+                  float w = (1.0f - tca/cfg.dodgeLead) * (1.0f - d/cfg.dodgeRadius);
+                  out.x += side.x*w; out.y += side.z*w;
+              }
+              float l = sqrtf(out.x*out.x + out.y*out.y);
+              if(l > 1e-3f){ out.x = out.x/l*cfg.dodgePower; out.y = out.y/l*cfg.dodgePower; }
+              return out;
+          }
+          void tap_jni(float nx, float ny);
+
+          void features_tick(float dt){
+              W.time += dt;
+              world_update(dt);
+              bool ok = input_discover();
+              g_info.haveInput = ok && inp_ok();
+              if(!g_info.haveInput || !W.hasMe) return;
+              char* b = (char*)inp.obj;
+              Ent* tgt = pick_target();
+              float dist = 0;
+              Vec2 atk{0,0}; bool fire = false;
+              if(tgt){
+                  dist = vlen(tgt->pos - W.me);
+                  Vec3 tp = tgt->pos;
+                  float sp = fmaxf(cfg.projSpeed, 2.0f);
+                  float tt = (dist / sp) * (1.0f + cfg.leadExtra);
+                  if(cfg.lead) tp = tp + tgt->vel * tt;
+                  bool d = false; atk = dir_world(tp, d);
+                  if(cfg.aimbot && d && dist <= cfg.range) fire = cfg.autoShoot;
+              }
+              if(cfg.aimbot && tgt && dist <= cfg.range){
+                  bool active = cfg.killAura ? (dist <= cfg.auraRange) : true;
+                  wv(b, inp.at, inp.atx, inp.aty, atk);
+                  if(inp.fire >= 0 && active){
+                      static double lt = 0; double t = now_s();
+                      if(fire){
+                          if(cfg.holdFire) *(uint8_t*)(b + inp.fire) = 1;
+                          else {
+                              if(t - lt > cfg.retap){ lt = t; *(uint8_t*)(b + inp.fire) = 1; }
+                              else if(t - lt > 0.07) *(uint8_t*)(b + inp.fire) = 0;
+                          }
+                      }
+                  }
+                  if(cfg.autoSuper && tgt->maxhp > 0 && (tgt->hp / tgt->maxhp * 100.0f) <= cfg.superHp && dist <= cfg.superRange){
+                      wv(b, inp.sup, inp.supx, inp.supy, atk);
+                      if(inp.supf >= 0) *(uint8_t*)(b + inp.supf) = 1;
+                  }
+              }
+              if(cfg.autoGadget && inp.gad >= 0 && W.meMax > 0 && (W.meHp / W.meMax * 100.0f) <= cfg.gadgetHp){
+                  static double gt = 0; double t = now_s();
+                  if(t - gt > 0.45){ gt = t; *(uint8_t*)(b + inp.gad) = 1; } else *(uint8_t*)(b + inp.gad) = 0;
+              }
+              Vec2 mv{0,0}; bool any = false;
+              if(cfg.autoDodge && (cfg.dodgeShots || !W.projs.empty())){ Vec2 d = dodge_vec(); if(d.x != 0 || d.y != 0){ mv = d; any = true; } }
+              if(cfg.spin){ float a = (float)W.time * cfg.spinSpeed; mv = { cosf(a), sinf(a) }; any = true; }
+              else if(tgt){
+                  bool d = false; Vec2 to = dir_world(tgt->pos, d);
+                  if(cfg.follow && d && dist > cfg.followDist){ mv = { to.x, to.y }; any = true; }
+                  if(cfg.retreat && W.meMax > 0 && (W.meHp / W.meMax * 100.0f) <= cfg.retreatHp && d){ mv = { -to.x, -to.y }; any = true; }
+                  if(cfg.zigzag && !any && (atk.x != 0 || atk.y != 0)){
+                      float s = sinf((float)W.time * cfg.zigSpeed);
+                      mv = { -atk.y * s, atk.x * s }; any = true;
+                  }
+              }
+              if(cfg.antiAfk && !any){ mv = { 0.05f * sinf((float)W.time*1.7f), 0.05f * cosf((float)W.time*1.3f) }; any = true; }
+              float ml = sqrtf(mv.x*mv.x + mv.y*mv.y);
+              if(ml > 1.0f){ mv.x /= ml; mv.y /= ml; }
+              mv.x *= cfg.moveScale; mv.y *= cfg.moveScale;
+              if(any) wv(b, inp.mv, inp.mvx, inp.mvy, mv);
+
+              static double pinT = 0, agT = 0; double t = now_s();
+              if(cfg.autoPin && t - pinT > cfg.pinEvery){ pinT = t; tap_jni(cfg.pinX, cfg.pinY); }
+              if(cfg.autoAgain && t - agT > cfg.againEvery){ agT = t; tap_jni(cfg.againX, cfg.againY); }
+          }
+
+          void features_init(){}
+
+          static ImU32 teamColor(int team){ return team == 1 ? IM_COL32(255,80,80,255) : IM_COL32(255,190,60,255); }
+          void features_overlay(void* d, float w, float h){
+              ImDrawList* dl = (ImDrawList*)d;
+              float cx = w*0.5f, cy = h*0.5f;
+              if(cfg.crosshair) dl->AddCircle(ImVec2(cx,cy), 7.0f, IM_COL32(255,255,255,150), 16, 1.5f);
+              if(cfg.fovCircle) dl->AddCircle(ImVec2(cx,cy), w*0.19f, IM_COL32(0,210,255,90), 64, 1.5f);
+              if(cfg.fpsHud){
+                  char b[64]; snprintf(b, 64, "%.0f FPS | %d ent | %d proj | inp:%d", ImGui::GetIO().Framerate, g_info.ents, g_info.projs, (int)g_info.haveInput);
+                  dl->AddText(ImVec2(14, 12), IM_COL32(120,255,160,220), b);
+              }
+              if(!W.hasMe) return;
+              Vec2 ms; if(!w2s(W.me, ms)) return;
+              ImVec2 mS(ms.x, h - ms.y);
+              for(auto& e : W.ents){
+                  if(!e.enemy) continue;
+                  if(e.maxhp > 0 && e.hp <= 0) continue;
+                  float dist = vlen(e.pos - W.me); if(dist > cfg.maxDist) continue;
+                  Vec2 sb, st; if(!w2s(e.pos, sb)) continue;
+                  if(!w2s(e.pos + Vec3{0, 1.9f, 0}, st)) st = sb;
+                  float x = sb.x, yb = h - sb.y, yt = h - st.y;
+                  float bh = fabsf(yb - yt); if(bh < 2.0f) bh = 2.0f; float bw = bh * cfg.boxWidth;
+                  if(cfg.espBox) dl->AddRect(ImVec2(x-bw*0.5f, fminf(yt,yb)), ImVec2(x+bw*0.5f, fmaxf(yt,yb)+4), teamColor(e.team), 2.0f, 0, 1.6f);
+                  if(cfg.espHp && e.maxhp > 0){
+                      float pct = fminf(fmaxf(e.hp/e.maxhp, 0.0f), 1.0f);
+                      float bx = x - bw*0.5f - 7.0f, by = fminf(yt,yb), hh = fmaxf(bh+4.0f, 12.0f);
+                      dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx+4, by+hh), IM_COL32(0,0,0,170));
+                      dl->AddRectFilled(ImVec2(bx, by + hh*(1.0f-pct)), ImVec2(bx+4, by+hh), IM_COL32(70,220,70,235));
+                  }
+                  char buf[96];
+                  if(cfg.espDist){ snprintf(buf, 96, "%.1fm", dist); dl->AddText(ImVec2(x - 14, yt - 16), IM_COL32(255,255,255,230), buf); }
+                  if(cfg.espAmmo && e.ammo >= 0){ snprintf(buf, 96, "ammo %d", e.ammo); dl->AddText(ImVec2(x - 18, fmaxf(yt,yb) + 6), IM_COL32(150,220,255,230), buf); }
+                  if(cfg.espName){ snprintf(buf, 96, "t%d hp%.0f", e.team, e.hp); dl->AddText(ImVec2(x - 20, fmaxf(yt,yb) + 20), IM_COL32(255,200,120,220), buf); }
+                  if(cfg.espLine) dl->AddLine(mS, ImVec2(x, (yt+yb)*0.5f), teamColor(e.team), 1.2f);
+              }
+              if(cfg.projTracer) for(auto& p : W.projs){
+                  Vec2 a, b; if(!w2s(p.pos, a) || !w2s(p.pos + p.vel * 0.35f, b)) continue;
+                  dl->AddLine(ImVec2(a.x, h - a.y), ImVec2(b.x, h - b.y), IM_COL32(255,60,60,220), 2.0f);
+                  dl->AddCircleFilled(ImVec2(a.x, h - a.y), 3.0f, IM_COL32(255,60,60,255));
+              }
+          }
+
+          void features_dump(){
+              std::string path = g_filesDir + "/dump.txt";
+              FILE* f = fopen(path.c_str(), "w"); if(!f) return;
+              fprintf(f, "MODMENU DUMP\ntime %.0f\nents %d projs %d hasMe %d input %d\n", now_s(), g_info.ents, g_info.projs, (int)W.hasMe, (int)g_info.haveInput);
+              fprintf(f, "entCls %p off team=%d hp=%d maxhp=%d local=%d ammo=%d\n", W.entCls, W.off.team, W.off.hp, W.off.maxhp, W.off.local, W.off.ammo);
+              fprintf(f, "input %p mv=%d mvx=%d mvy=%d at=%d atx=%d aty=%d fire=%d sup=%d gad=%d\n",
+                      inp.obj, inp.mv, inp.mvx, inp.mvy, inp.at, inp.atx, inp.aty, inp.fire, inp.sup, inp.gad);
+              for(int i = 0; names::kEntity[i]; ++i){
+                  void* k = get_class(names::kEntity[i]); if(!k) continue;
+                  fprintf(f, "\nclass %s (%p) fields:\n", names::kEntity[i], k);
+                  for(void* kk = k; kk; kk = ic::class_get_parent(kk)){
+                      void* it = nullptr; void* fl;
+                      while((fl = ic::class_get_fields(kk, &it)))
+                          fprintf(f, "  %-40s +0x%zx\n", ic::field_get_name(fl), ic::field_get_offset(fl));
+                  }
+              }
+              const char* needles[] = {"Player","Input","Projectile","Battle","Camera","Local", nullptr};
+              fputs("\nnearby classes:\n", f);
+              ic_dump_classes(f, needles);
+              fclose(f);
+              MLOG("dump written: %s", path.c_str());
+          }
+          EOF
+          cat > modmenu/cpp/menu.cpp <<'EOF'
+          #include "features.h"
+          #include "imgui.h"
+
+          static void H(const char* t){ if(ImGui::IsItemHovered()) ImGui::SetTooltip("%s", t); }
+
+          void draw_menu(){
+              ImGui::SetNextWindowSize(ImVec2(340, 0), ImGuiCond_FirstUseEver);
+              ImGui::SetNextWindowPos(ImVec2(40, 80), ImGuiCond_FirstUseEver);
+              ImGui::Begin("MOD MENU  v1.0");
+              if(ImGui::BeginTabBar("tabs")){
+                  if(ImGui::BeginTabItem("Combat")){
+                      ImGui::Checkbox("Aimbot", &cfg.aimbot); H("Steer attack axis to predicted target");
+                      ImGui::Checkbox("Lead prediction", &cfg.lead);
+                      if(ImGui::SliderFloat("Aim range", &cfg.range, 1.5f, 14.0f, "%.1f m")) {}
+                      ImGui::SliderFloat("Proj speed", &cfg.projSpeed, 4.0f, 60.0f, "%.0f");
+                      ImGui::SliderFloat("Lead extra", &cfg.leadExtra, -0.5f, 1.0f, "%.2f");
+                      ImGui::Combo("Target", &cfg.targetMode, "Nearest\0Lowest HP\0");
+                      ImGui::Checkbox("Auto shoot", &cfg.autoShoot);
+                      ImGui::Checkbox("Hold fire (else re-tap)", &cfg.holdFire);
+                      if(!cfg.holdFire) ImGui::SliderFloat("Re-tap gap", &cfg.retap, 0.04f, 0.4f, "%.2f s");
+                      ImGui::Separator();
+                      ImGui::Checkbox("Auto Dodge", &cfg.autoDodge); H("Multi-projectile perpendicular evasion");
+                      ImGui::SliderFloat("Dodge radius", &cfg.dodgeRadius, 0.3f, 4.0f, "%.1f m");
+                      ImGui::SliderFloat("Dodge window", &cfg.dodgeLead, 0.1f, 1.2f, "%.2f s");
+                      ImGui::SliderFloat("Dodge power", &cfg.dodgePower, 0.2f, 1.2f, "%.2f");
+                      ImGui::Checkbox("Zig-zag strafe", &cfg.zigzag);
+                      ImGui::SliderFloat("Zig speed", &cfg.zigSpeed, 1.0f, 16.0f, "%.1f");
+                      ImGui::Separator();
+                      ImGui::Checkbox("Kill Aura (close-range lock)", &cfg.killAura);
+                      ImGui::SliderFloat("Aura range", &cfg.auraRange, 0.8f, 5.0f, "%.1f m");
+                      ImGui::Checkbox("Auto Super", &cfg.autoSuper);
+                      ImGui::SliderFloat("Super at enemy HP %", &cfg.superHp, 5.0f, 100.0f, "%.0f");
+                      ImGui::SliderFloat("Super range", &cfg.superRange, 1.0f, 12.0f, "%.1f m");
+                      ImGui::Checkbox("Auto Gadget", &cfg.autoGadget);
+                      ImGui::SliderFloat("Gadget at my HP %", &cfg.gadgetHp, 5.0f, 90.0f, "%.0f");
+                      ImGui::EndTabItem();
+                  }
+                  if(ImGui::BeginTabItem("Move")){
+                      ImGui::Checkbox("Follow target", &cfg.follow);
+                      ImGui::SliderFloat("Follow distance", &cfg.followDist, 1.0f, 10.0f, "%.1f m");
+                      ImGui::Checkbox("Spin", &cfg.spin);
+                      ImGui::SliderFloat("Spin speed", &cfg.spinSpeed, 0.3f, 8.0f, "%.1f");
+                      ImGui::Checkbox("Retreat on low HP", &cfg.retreat);
+                      ImGui::SliderFloat("Retreat HP %", &cfg.retreatHp, 5.0f, 80.0f, "%.0f");
+                      ImGui::SliderFloat("Move scale", &cfg.moveScale, 0.1f, 1.0f, "%.2f");
+                      ImGui::Checkbox("Anti-AFK micro input", &cfg.antiAfk);
+                      ImGui::EndTabItem();
+                  }
+                  if(ImGui::BeginTabItem("Visual")){
+                      ImGui::Checkbox("ESP", &cfg.esp);
+                      ImGui::Checkbox("Boxes", &cfg.espBox);
+                      ImGui::Checkbox("HP bars", &cfg.espHp);
+                      ImGui::Checkbox("Distance", &cfg.espDist);
+                      ImGui::Checkbox("Names/team/hp text", &cfg.espName);
+                      ImGui::Checkbox("Enemy ammo", &cfg.espAmmo);
+                      ImGui::Checkbox("Enemy tracer lines", &cfg.espLine);
+                      ImGui::Checkbox("Projectile tracers", &cfg.projTracer);
+                      ImGui::Checkbox("FOV circle", &cfg.fovCircle);
+                      ImGui::Checkbox("Crosshair", &cfg.crosshair);
+                      ImGui::Checkbox("FPS / debug HUD", &cfg.fpsHud);
+                      ImGui::SliderFloat("Max ESP dist", &cfg.maxDist, 5.0f, 60.0f, "%.0f m");
+                      ImGui::SliderFloat("Box width", &cfg.boxWidth, 0.2f, 1.0f, "%.2f");
+                      ImGui::EndTabItem();
+                  }
+                  if(ImGui::BeginTabItem("Auto")){
+                      ImGui::Checkbox("Auto Pin / Spray (tap)", &cfg.autoPin);
+                      ImGui::SliderFloat("Pin every", &cfg.pinEvery, 1.0f, 20.0f, "%.1f s");
+                      ImGui::SliderFloat("Pin X", &cfg.pinX, 0.0f, 1.0f, "%.2f");
+                      ImGui::SliderFloat("Pin Y", &cfg.pinY, 0.0f, 1.0f, "%.2f");
+                      ImGui::Separator();
+                      ImGui::Checkbox("Auto Play Again (tap)", &cfg.autoAgain);
+                      ImGui::SliderFloat("Again every", &cfg.againEvery, 1.0f, 15.0f, "%.1f s");
+                      ImGui::SliderFloat("Again X", &cfg.againX, 0.0f, 1.0f, "%.2f");
+                      ImGui::SliderFloat("Again Y", &cfg.againY, 0.0f, 1.0f, "%.2f");
+                      ImGui::EndTabItem();
+                  }
+                  if(ImGui::BeginTabItem("Tools")){
+                      ImGui::Text("ents %d  projs %d", g_info.ents, g_info.projs);
+                      ImGui::Text("local %s  input %s", g_info.hasLocal ? "OK" : "none", g_info.haveInput ? "OK" : "none");
+                      ImGui::Text("%.0f FPS", ImGui::GetIO().Framerate);
+                      if(ImGui::Button("Dump classes/fields -> files/dump.txt")) features_dump();
+                      ImGui::TextWrapped("Menu: tap MOD / 3 fingers. Close: 3 fingers.");
+                      ImGui::EndTabItem();
+                  }
+                  ImGui::EndTabBar();
+              }
+              ImGui::End();
+          }
+          EOF
+          cat > modmenu/cpp/main.cpp <<'EOF'
+          #include <jni.h>
+          #include <EGL/egl.h>
+          #include <GLES3/gl3.h>
+          #include <thread>
+          #include <atomic>
+          #include <cstring>
+          #include <cmath>
+          #include <cstdio>
+          #include <unistd.h>
+          #include "imgui.h"
+          #include "imgui_impl_opengl3.h"
+          #include "dobby.h"
+          #include "sdk.h"
+          #include "features.h"
+
+          std::string g_filesDir;
+          static JavaVM* g_vm = nullptr;
+          static jclass g_loader = nullptr;
+          static jmethodID g_tap = nullptr;
+          static float g_density = 2.75f;
+          static int g_w = 0, g_h = 0;
+          static std::atomic<bool> g_open{false};
+          static std::atomic<int> g_pendAct{-1};
+          static std::atomic<float> g_pendX{0}, g_pendY{0};
+          static EGLBoolean (*orig_swap)(EGLDisplay, EGLSurface) = nullptr;
+          static bool g_imguiReady = false;
+          static double g_last = 0;
+
+          static double now_s(){ timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec*1e-9; }
+
+          void tap_jni(float nx, float ny){
+              if(!g_vm || !g_loader || !g_tap || g_w <= 0) return;
+              JNIEnv* env = nullptr;
+              if(g_vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK){
+                  if(g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+              }
+              env->CallStaticVoidMethod(g_loader, g_tap, nx * (float)g_w, ny * (float)g_h);
+              if(env->ExceptionCheck()) env->ExceptionClear();
+          }
+
+          static void render_frame(){
+              ImGuiIO& io = ImGui::GetIO();
+              io.DisplaySize = ImVec2((float)g_w, (float)g_h);
+              static bool down = false; static float ly = 0;
+              int a = g_pendAct.exchange(-1);
+              if(a >= 0){
+                  float x = g_pendX, y = g_pendY;
+                  io.AddMousePosEvent(x, y);
+                  if(a == 0){ io.AddMouseButtonEvent(0, true); down = true; ly = y; }
+                  else if(a == 1){ io.AddMouseButtonEvent(0, false); down = false; }
+                  else if(a == 2 && down && !ImGui::IsAnyItemActive()){
+                      float dy = y - ly;
+                      if(fabsf(dy) > 0.5f){ io.AddMouseWheelEvent(0.0f, -dy / 45.0f); ly = y; }
+                  }
+              }
+              double t = now_s();
+              float dt = g_last > 0 ? (float)(t - g_last) : 0.016f; if(dt > 0.1f) dt = 0.1f; g_last = t;
+              features_tick(dt);
+              ImGui_ImplOpenGL3_NewFrame();
+              ImGui::NewFrame();
+              if(g_open.load()) draw_menu();
+              features_overlay(ImGui::GetBackgroundDrawList(), (float)g_w, (float)g_h);
+              ImGui::Render();
+              ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+          }
+
+          static void on_frame(EGLDisplay d, EGLSurface s){
+              EGLint w = 0, h = 0;
+              eglQuerySurface(d, s, EGL_WIDTH, &w); eglQuerySurface(d, s, EGL_HEIGHT, &h);
+              if(w <= 0 || h <= 0) return;
+              g_w = w; g_h = h;
+              if(!g_imguiReady){
+                  IMGUI_CHECKVERSION(); ImGui::CreateContext();
+                  ImGuiIO& io = ImGui::GetIO();
+                  io.IniFilename = nullptr;
+                  io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+                  ImFontConfig fc; fc.SizePixels = 16.0f * g_density;
+                  io.Fonts->AddFontDefault(&fc);
+                  ImGui::GetStyle().ScaleAllSizes(g_density * 0.8f);
+                  ImGui::StyleColorsDark();
+                  if(!ImGui_ImplOpenGL3_Init("#version 300 es")){ MLOG("imgui gl init failed"); return; }
+                  g_imguiReady = true;
+                  return;
+              }
+              render_frame();
+          }
+
+          static EGLBoolean hook_swap(EGLDisplay d, EGLSurface s){
+              on_frame(d, s);
+              return orig_swap ? orig_swap(d, s) : EGL_FALSE;
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_modmenu_Loader_nativeInit(JNIEnv* env, jclass, jobject act, jstring files, jfloat density){
+              env->GetJavaVM(&g_vm);
+              const char* f = env->GetStringUTFChars(files, nullptr);
+              g_filesDir = f ? f : "";
+              if(f) env->ReleaseStringUTFChars(files, f);
+              g_density = density;
+              jclass c = env->FindClass("com/modmenu/Loader");
+              g_loader = (jclass)env->NewGlobalRef(c);
+              g_tap = env->GetStaticMethodID(c, "tap", "(FF)V");
+
+              std::thread([](){
+                  for(int i = 0; i < 900; ++i){ if(dlsym(RTLD_DEFAULT, "il2cpp_domain_get")) break; usleep(100000); }
+                  if(!ic_load()) MLOG("il2cpp api not found (stripped?)");
+                  features_init();
+              }).detach();
+
+              void* sym = DobbySymbolResolver("libEGL.so", "eglSwapBuffers");
+              if(!sym) sym = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
+              if(sym && !orig_swap){
+                  int rc = DobbyHook(sym, (dobby_dummy_func_t)hook_swap, (dobby_dummy_func_t*)&orig_swap);
+                  MLOG("eglSwapBuffers hook rc=%d", rc);
+              }
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_modmenu_Loader_nativeTouch(JNIEnv*, jclass, jint action, jfloat x, jfloat y){
+              g_pendX.store(x); g_pendY.store(y); g_pendAct.store(action);
+          }
+          extern "C" JNIEXPORT void JNICALL Java_com_modmenu_Loader_nativeSetOpen(JNIEnv*, jclass, jboolean o){
+              g_open.store(o);
+          }
+          EOF
+          cat > modmenu/java/com/modmenu/Loader.java <<'EOF'
+          package com.modmenu;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.pm.PackageInfo;
+          import android.content.pm.Signature;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.os.SystemClock;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.Window;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Proxy;
+
+          public class Loader {
+              static { System.loadLibrary("modmenu"); }
+              public static native void nativeInit(Activity a, String filesDir, float density);
+              public static native void nativeTouch(int action, float x, float y);
+              public static native void nativeSetOpen(boolean open);
+
+              static boolean open = false;
+              static float fabX = -1, fabY = -1, d = 2.75f;
+              static View decor = null;
+              static TouchView touch = null;
+
+              public static void init(final Activity act) {
+                  try {
+                      if (act == null || touch != null) return;
+                      d = act.getResources().getDisplayMetrics().density;
+                      if (fabX < 0) { fabX = 70 * d; fabY = 260 * d; }
+                      try { SigSpoof.apply(act); } catch (Throwable ignored) {}
+                      touch = new TouchView(act);
+                      act.addContentView(touch, new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                      Window w = act.getWindow();
+                      decor = w != null ? w.getDecorView() : null;
+                      nativeInit(act, act.getExternalFilesDir(null).getAbsolutePath(), d);
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void setOpen(boolean o) {
+                  open = o;
+                  try { nativeSetOpen(o); } catch (Throwable ignored) {}
+                  if (touch != null) touch.invalidate();
+              }
+
+              public static void tap(final float x, final float y) {
+                  final View v = decor; if (v == null) return;
+                  v.post(new Runnable() { public void run() {
+                      long t = SystemClock.uptimeMillis();
+                      MotionEvent dn = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0);
+                      MotionEvent mv = MotionEvent.obtain(t, t + 16, MotionEvent.ACTION_MOVE, x + 0.5f, y, 0);
+                      MotionEvent up = MotionEvent.obtain(t, t + 40, MotionEvent.ACTION_UP, x, y, 0);
+                      v.dispatchTouchEvent(dn); v.dispatchTouchEvent(mv); v.dispatchTouchEvent(up);
+                      dn.recycle(); mv.recycle(); up.recycle();
+                  }});
+              }
+
+              static class TouchView extends View {
+                  final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  boolean held = false, moved = false;
+                  TouchView(Context c) {
+                      super(c);
+                      setWillNotDraw(false);
+                      p.setColor(0xFF7C4DFF); p.setTextAlign(Paint.Align.CENTER); p.setFakeBoldText(true);
+                  }
+                  @Override protected void onDraw(Canvas c) {
+                      if (open) return;
+                      float r = 26 * d;
+                      c.drawCircle(fabX, fabY, r, p);
+                      p.setColor(Color.WHITE); p.setTextSize(13 * d);
+                      c.drawText("MOD", fabX, fabY + 5 * d, p);
+                      p.setColor(0xFF7C4DFF);
+                  }
+                  float dist(MotionEvent e) { return (float) Math.hypot(e.getX() - fabX, e.getY() - fabY); }
+                  @Override public boolean onTouchEvent(MotionEvent e) {
+                      int act = e.getActionMasked();
+                      if (act == MotionEvent.ACTION_POINTER_DOWN && e.getPointerCount() >= 3) {
+                          setOpen(!open); return true;
+                      }
+                      if (open) {
+                          switch (act) {
+                              case MotionEvent.ACTION_DOWN: nativeTouch(0, e.getX(), e.getY()); return true;
+                              case MotionEvent.ACTION_MOVE: nativeTouch(2, e.getX(), e.getY()); return true;
+                              case MotionEvent.ACTION_UP:
+                              case MotionEvent.ACTION_CANCEL: nativeTouch(1, e.getX(), e.getY()); return true;
+                          }
+                          return true;
+                      }
+                      float r = 30 * d;
+                      switch (act) {
+                          case MotionEvent.ACTION_DOWN:
+                              if (dist(e) <= r) { held = true; moved = false; return true; }
+                              return false;
+                          case MotionEvent.ACTION_MOVE:
+                              if (held) { if (dist(e) > r * 0.4f) moved = true; fabX = e.getX(); fabY = e.getY(); invalidate(); return true; }
+                              return false;
+                          case MotionEvent.ACTION_UP:
+                              if (held && !moved) { held = false; setOpen(true); return true; }
+                              held = false; invalidate(); return true;
+                      }
+                      return false;
+                  }
+              }
+
+              static class SigSpoof {
+                  static byte[] read(Context c) {
+                      try (InputStream in = c.getAssets().open("modsig.bin")) {
+                          ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                          byte[] buf = new byte[4096]; int n;
+                          while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                          return bo.toByteArray();
+                      } catch (Throwable t) { return null; }
+                  }
+                  static void patch(PackageInfo pi, byte[] der) {
+                      if (pi == null || der == null) return;
+                      if (pi.signatures != null && pi.signatures.length > 0) pi.signatures[0] = new Signature(der);
+                      try { Field f = PackageInfo.class.getField("signingInfo"); Object si = f.get(pi); if (si == null) pi.signingInfo = null; } catch (Throwable ignored) {}
+                  }
+                  static void apply(Context ctx) throws Exception {
+                      final byte[] der = read(ctx); if (der == null) return;
+                      Class<?> at = Class.forName("android.app.ActivityThread");
+                      Object thread = at.getMethod("currentActivityThread").invoke(null);
+                      final Object pm = at.getMethod("getPackageManager").invoke(thread);
+                      Field f = pm.getClass().getDeclaredField("mPM"); f.setAccessible(true);
+                      final Object base = f.get(pm);
+                      Class<?> ipm = Class.forName("android.content.pm.IPackageManager");
+                      Object proxy = Proxy.newProxyInstance(SigSpoof.class.getClassLoader(), new Class<?>[]{ ipm },
+                          (o, m, args) -> {
+                              Object r;
+                              try { r = m.invoke(base, args); }
+                              catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                              if (r instanceof PackageInfo) patch((PackageInfo) r, der);
+                              else if (r instanceof PackageInfo[]) for (PackageInfo pi : (PackageInfo[]) r) patch(pi, der);
+                              return r;
+                          });
+                      f.set(pm, proxy);
+                  }
+              }
+          }
+          EOF
+          cat > modmenu/tools/patch_apk.py <<'EOF'
+          #!/usr/bin/env python3
+          import os, sys, re, glob, shutil, struct, zipfile, subprocess as sp
+
+          BASE, OUT, PKG = (os.path.abspath(a) for a in sys.argv[1:4])
+          W = os.path.abspath(OUT + ".work")
+          run = lambda *c: sp.run(c, check=True)
+
+          def lp(d, o):
+              n = struct.unpack_from("<I", d, o)[0]
+              return d[o+4:o+4+n], o+4+n
+
+          def v2_cert(path):
+              d = open(path, "rb").read()
+              if d[-22:-18] != b"PK\x05\x06": return None
+              cd = struct.unpack("<I", d[-6:-2])[0]
+              if d[cd-16:cd] != b"APK Sig Block 42": return None
+              size = struct.unpack("<Q", d[cd-24:cd-16])[0]
+              blk = d[cd-size-8:cd-8]; o = 8
+              while o + 12 <= len(blk):
+                  ln = struct.unpack_from("<Q", blk, o)[0]; bid = struct.unpack_from("<I", blk, o+8)[0]
+                  val = blk[o+12:o+8+ln]; o += 8 + ln
+                  if bid == 0x7109871A:
+                      signers, _ = lp(val, 0)
+                      signer, _ = lp(signers, 0)
+                      signed, _ = lp(signer, 0)
+                      digests, p = lp(signed, 0)
+                      certs, _ = lp(signed, p)
+                      der, _ = lp(certs, 0)
+                      return der
+              return None
+
+          if os.path.isdir(W): shutil.rmtree(W)
+          run("apktool", "d", "-f", BASE, "-o", W)
+
+          so = os.path.join(PKG, "lib/arm64-v8a/libmodmenu.so")
+          assert os.path.isfile(so), "libmodmenu.so missing"
+          os.makedirs(os.path.join(W, "lib/arm64-v8a"), exist_ok=True)
+          shutil.copy2(so, os.path.join(W, "lib/arm64-v8a/libmodmenu.so"))
+
+          shutil.copytree(os.path.join(PKG, "smali/com"), os.path.join(W, "smali/com"), dirs_exist_ok=True)
+
+          cert = None
+          with zipfile.ZipFile(BASE) as z:
+              c = [n for n in z.namelist() if n.startswith("META-INF/") and n.upper().rsplit(".", 1)[-1] in ("RSA", "DSA", "EC")]
+              if c: cert = z.read(c[0])
+          if not cert: cert = v2_cert(BASE)
+          os.makedirs(os.path.join(W, "assets"), exist_ok=True)
+          if cert: open(os.path.join(W, "assets/modsig.bin"), "wb").write(cert)
+          print("cert:", len(cert) if cert else "none (SigSpoof off)")
+
+          man = open(os.path.join(W, "AndroidManifest.xml"), encoding="utf-8").read()
+          pkg = re.search(r'package="([^"]+)"', man).group(1)
+          launcher = None
+          for m in re.finditer(r"<activity\b([^>]*)>(.*?)</activity>", man, re.S):
+              if "android.intent.action.MAIN" in m.group(2) and "android.intent.category.LAUNCHER" in m.group(2):
+                  launcher = re.search(r'android:name="([^"]+)"', m.group(1)).group(1); break
+          assert launcher, "launcher not found"
+          full = pkg + launcher if launcher.startswith(".") else launcher
+          cands = glob.glob(os.path.join(W, "smali*", full.replace(".", "/") + ".smali"))
+          assert cands, "smali for %s not found" % full
+          f = cands[0]; src = open(f, encoding="utf-8").read()
+          m = re.search(r"\.method\s+[^\n]*\bonCreate\(Landroid/os/Bundle;\)V[^\n]*\n", src)
+          assert m, "onCreate not found"
+          start = m.end(); end = src.index(".end method", start); body = src[start:end]
+          i = body.rfind("return-void"); ls = body.rfind("\n", 0, i) + 1
+          body = body[:ls] + "    invoke-static {p0}, Lcom/modmenu/Loader;->init(Landroid/app/Activity;)V\n" + body[ls:]
+          open(f, "w", encoding="utf-8").write(src[:start] + body + src[end:])
+          print("patched", f)
+
+          un = OUT + ".unsigned.apk"
+          run("apktool", "b", W, "-o", un)
+          if not os.path.exists("mod.keystore"):
+              run("keytool", "-genkeypair", "-keystore", "mod.keystore", "-alias", "k", "-keyalg", "RSA",
+                  "-keysize", "2048", "-validity", "10000", "-storepass", "android", "-keypass", "android", "-dname", "CN=mod")
+          run("zipalign", "-f", "-p", "4", un, OUT + ".aligned.apk")
+          run("apksigner", "sign", "--ks", "mod.keystore", "--ks-pass", "pass:android", "--key-pass", "pass:android",
+              "--out", OUT, OUT + ".aligned.apk")
+          print("DONE ->", OUT)
+          EOF
+
+      - name: build libmodmenu.so
+        run: |
+          cmake -S modmenu/cpp -B nb -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release
+          cmake --build nb -j4
+          mkdir -p pkg/lib/arm64-v8a
+          cp $(find nb -name 'libmodmenu.so' | head -1) pkg/lib/arm64-v8a/libmodmenu.so
+          ls -la pkg/lib/arm64-v8a
+
+      - name: Loader.java to smali
+        run: |
+          javac -source 8 -target 8 -cp $ANDROID_HOME/platforms/$PLAT/android.jar \
+                -d classes modmenu/java/com/modmenu/Loader.java
+          $ANDROID_HOME/build-tools/$BT/d8 --min-api 24 --lib $ANDROID_HOME/platforms/$PLAT/android.jar \
+                --output dex $(find classes -name '*.class')
+          curl -sL -o baksmali.jar https://repo1.maven.org/maven2/org/smali/baksmali/2.5.2/baksmali-2.5.2.jar
+          java -jar baksmali.jar d dex/classes.dex -o pkg/smali
+          ls pkg/smali/com/modmenu
+
+      - name: base apk
+        env: { BASE_URL: '${{ secrets.BASE_APK_URL }}' }
+        run: |
+          mkdir -p input
+          if [ -f modmenu/base.apk ]; then cp modmenu/base.apk input/base.apk
+          else curl -L -sS -o input/base.apk "$BASE_URL"; fi
+          ls -la input
+
+      - name: patch and sign
+        run: |
+          mkdir -p bin
+          curl -sL -o bin/apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
+          printf '#!/bin/sh\nexec java -jar %s/bin/apktool.jar "$@"\n' "$PWD" > bin/apktool
+          chmod +x bin/apktool
+          export PATH="$PWD/bin:$ANDROID_HOME/build-tools/$BT:$PATH"
+          python3 modmenu/tools/patch_apk.py input/base.apk BrawlMod.apk pkg
+
+      - uses: actions/upload-artifact@v4
+        with: { name: BrawlMod, path: BrawlMod.apk, if-no-files-found: error }
